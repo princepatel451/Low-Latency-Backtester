@@ -68,13 +68,25 @@ int main(int argc, char** argv) {
                     static_cast<double>(n) / s / 1e6, static_cast<unsigned long long>(allocs), reserved / 1024);
     }
 
-    std::puts("\n[throughput] full engine, single thread");
-    for (const char* name : {"maker", "momentum", "meanrev", "imbalance"}) {
+    std::puts("\n[throughput] full engine, single thread (pool vs heap)");
+    for (bool pooled : {false, true}) {
+        std::uint64_t allocs = 0;
+        const double s = best_seconds([&] {
+            bt::MarketMaker st;
+            const auto before = g_allocs.load();
+            bt::run(data.data(), n, st, cfg, pooled);
+            allocs = g_allocs.load() - before;
+        });
+        std::printf("  maker (%-4s) %7.2f M events/s  heap allocations=%llu\n",
+                    pooled ? "pool" : "heap", static_cast<double>(n) / s / 1e6,
+                    static_cast<unsigned long long>(allocs));
+    }
+    for (const char* name : {"momentum", "meanrev", "imbalance"}) {
         const double s = best_seconds([&] {
             auto st = bt::make_strategy(name);
             bt::run(data.data(), n, *st, cfg);
         });
-        std::printf("  %-10s %7.2f M events/s\n", name, static_cast<double>(n) / s / 1e6);
+        std::printf("  %-12s %7.2f M events/s\n", name, static_cast<double>(n) / s / 1e6);
     }
 
     {
@@ -89,8 +101,8 @@ int main(int argc, char** argv) {
         }
         std::sort(ns.begin(), ns.end());
         std::printf("\n[latency] per event, maker (includes timer overhead)\n"
-                    "  p50=%uns p99=%uns p99.9=%uns max=%uns\n",
-                    ns[n / 2], ns[n * 99 / 100], ns[n * 999 / 1000], ns.back());
+                    "  p50=%uns p95=%uns p99=%uns p99.9=%uns max=%uns\n",
+                    ns[n / 2], ns[n * 95 / 100], ns[n * 99 / 100], ns[n * 999 / 1000], ns.back());
     }
 
     std::puts("\n[pipeline] CSV parse + simulate");
@@ -107,23 +119,38 @@ int main(int argc, char** argv) {
     }
     std::remove("bench.csv");
 
+    auto cpu_seconds = [] {
+        rusage u{};
+        getrusage(RUSAGE_SELF, &u);
+        return static_cast<double>(u.ru_utime.tv_sec + u.ru_stime.tv_sec) +
+               static_cast<double>(u.ru_utime.tv_usec + u.ru_stime.tv_usec) * 1e-6;
+    };
+
     std::puts("\n[sweep] 8 independent backtests");
     double base = 0;
     for (unsigned t : {1u, 2u, 4u, 8u}) {
-        const double s = best_seconds([&] {
-            std::vector<std::unique_ptr<bt::Strategy>> owned;
-            std::vector<bt::Strategy*> raw;
-            for (int i = 0; i < 8; ++i) {
-                owned.push_back(std::make_unique<bt::MarketMaker>(10, 0.5 + 0.5 * i));
-                raw.push_back(owned.back().get());
-            }
-            bt::run_parallel(data.data(), n, raw, cfg, t);
-        }, 3);
-        if (t == 1) base = s;
-        std::printf("  threads=%u %6.3fs speedup=%.2fx\n", t, s, base / s);
+        std::vector<std::unique_ptr<bt::Strategy>> owned;
+        std::vector<bt::Strategy*> raw;
+        for (int i = 0; i < 8; ++i) {
+            owned.push_back(std::make_unique<bt::MarketMaker>(10, 0.5 + 0.5 * i));
+            raw.push_back(owned.back().get());
+        }
+        const double c0 = cpu_seconds();
+        const auto t0 = Clock::now();
+        bt::run_parallel(data.data(), n, raw, cfg, t);
+        const double wall = std::chrono::duration<double>(Clock::now() - t0).count();
+        const double cpu = cpu_seconds() - c0;
+        if (t == 1) base = wall;
+        std::printf("  threads=%u %6.3fs speedup=%.2fx cpu=%.0f%%\n",
+                    t, wall, base / wall, wall > 0 ? 100.0 * cpu / wall : 0.0);
     }
 
     rusage u{};
     getrusage(RUSAGE_SELF, &u);
-    std::printf("\npeak RSS %.1f MB\n", static_cast<double>(u.ru_maxrss) / 1024.0);
+#ifdef __APPLE__
+    const double rss_mb = static_cast<double>(u.ru_maxrss) / (1024.0 * 1024.0);
+#else
+    const double rss_mb = static_cast<double>(u.ru_maxrss) / 1024.0;
+#endif
+    std::printf("\npeak RSS %.1f MB\n", rss_mb);
 }

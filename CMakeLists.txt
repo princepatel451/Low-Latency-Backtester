@@ -27,6 +27,8 @@ endif()
 
 add_executable(backtest apps/backtest.cpp)
 target_link_libraries(backtest PRIVATE bt)
+add_executable(analysis apps/analysis.cpp)
+target_link_libraries(analysis PRIVATE bt)
 add_executable(bench bench/bench.cpp)
 target_link_libraries(bench PRIVATE bt)
 
